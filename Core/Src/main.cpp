@@ -96,58 +96,72 @@ static void ei_print_float(const char *label, float v)
 // -------------------------------------------------------------
 // Welford stats (double precision)
 // -------------------------------------------------------------
+// =============================================================
+//  Decoupled LODA inference with per-feature anomaly scoring
+// =============================================================
+
+#include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <cstddef>
+
+// -------------------------------------------------------------
+// Welford online statistics
+// -------------------------------------------------------------
 typedef struct {
     uint32_t n;
-    double mean;
-    double m2;
+    double   mean;
+    double   m2;
 } welford_t;
 
 static welford_t g_hum_stats  = {0, 0.0, 0.0};
 static welford_t g_temp_stats = {0, 0.0, 0.0};
 
-static const uint32_t k_warmup_samples = 150;
-static const float k_outlier_gate = 5.0f;
+#define K_WARMUP_SAMPLES   2000U
+#define K_OUTLIER_GATE     5.0f
 
-static void welford_update(welford_t *s, float x)
+volatile uint32_t t1 = 0;
+volatile uint32_t t2 = 0;
+
+static void welford_update(welford_t *s, double x)
 {
-    double val = (double)x;
     s->n++;
-    double delta = val - s->mean;
-    s->mean += delta / (double)s->n;
-    double delta2 = val - s->mean;
-    s->m2 += delta * delta2;
+    double delta  = x - s->mean;
+    s->mean      += delta / (double)s->n;
+    double delta2 = x - s->mean;
+    s->m2        += delta * delta2;
 }
 
-static float welford_stddev(const welford_t *s)
+static double welford_stddev(const welford_t *s)
 {
-    if (s->n < 2) return 0.0f;
+    if (s->n < 2) return 0.0;
     double var = s->m2 / (double)(s->n - 1);
-    if (var < 1e-9) return 0.0f;
-    return (float)sqrt(var);
+    if (var < 1e-15) return 0.0;
+    return sqrt(var);
 }
 
-static float zscore_from_stats(const welford_t *s, float x)
+static float zscore_from_stats(const welford_t *s, double x)
 {
-    float std = welford_stddev(s);
-    if (std <= 1e-6f) return 0.0f;
-    return (x - (float)s->mean) / std;
+    double sd = welford_stddev(s);
+    if (sd <= 1e-12) return 0.0f;
+    return (float)((x - s->mean) / sd);
 }
 
 // -------------------------------------------------------------
 // Warm-up data (randomly generated once)
 // -------------------------------------------------------------
-static float warmup_hum[k_warmup_samples];
-static float warmup_temp[k_warmup_samples];
+static float warmup_hum[K_WARMUP_SAMPLES];
+static float warmup_temp[K_WARMUP_SAMPLES];
 
-static uint32_t rand_range(uint32_t min_val, uint32_t max_val)
+static uint32_t rand_range(uint32_t lo, uint32_t hi)
 {
-    if (max_val <= min_val) return min_val;
-    return (uint32_t)(rand() % (max_val - min_val + 1U)) + min_val;
+    if (hi <= lo) return lo;
+    return (uint32_t)(rand() % (hi - lo + 1U)) + lo;
 }
 
 static void init_warmup_arrays(void)
 {
-    for (uint32_t i = 0; i < k_warmup_samples; i++) {
+    for (uint32_t i = 0; i < K_WARMUP_SAMPLES; i++) {
         warmup_hum[i]  = (float)rand_range(45, 60);
         warmup_temp[i] = (float)rand_range(24, 29);
     }
@@ -161,147 +175,226 @@ static const float abnormal_samples[][2] = {
     {100.4f, 100.0f},
     {-90.0f,  25.0f},
     { 55.0f, -90.0f},
-    {120.0f, 110.0f}
+    {120.0f, 110.0f},
 };
-static const size_t k_abnormal_samples =
+static const size_t K_ABNORMAL_COUNT =
     sizeof(abnormal_samples) / sizeof(abnormal_samples[0]);
 
 // -------------------------------------------------------------
-// Signal buffer (2 features)
+// Signal buffer & callback
 // -------------------------------------------------------------
 static float g_window[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];
 
-int raw_feature_get_data(size_t offset, size_t length, float *out_ptr)
+int raw_feature_get_data(size_t offset, size_t length, float *out)
 {
     if (offset + length > EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE) {
-        ei_printf("ERR: Requesting data out of bounds\n");
+        ei_printf("ERR: raw_feature_get_data out of bounds\n");
         return EIDSP_OUT_OF_MEM;
     }
     for (size_t i = 0; i < length; i++) {
-        out_ptr[i] = g_window[offset + i];
+        out[i] = g_window[offset + i];
     }
     return EIDSP_OK;
 }
 
 // -------------------------------------------------------------
-// Main loop
+// Run classifier isolating a single feature
+//   feature_idx  0 = Hum, 1 = Temp
+//   The "other" slot is filled with its Welford mean (neutral).
+// -------------------------------------------------------------
+static EI_IMPULSE_ERROR run_single_feature(
+    size_t               feature_idx,
+    float                active_val,
+    float                neutral_hum,
+    float                neutral_temp,
+    float               *out_anomaly,
+    ei_impulse_result_t *out_result)
+{
+    g_window[0] = neutral_hum;
+    g_window[1] = neutral_temp;
+    g_window[feature_idx] = active_val;
+
+    signal_t sig;
+    sig.total_length = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE;
+    sig.get_data     = &raw_feature_get_data;
+
+    *out_result = {};
+    EI_IMPULSE_ERROR err = run_classifier(&sig, out_result, false);
+
+    if (err == EI_IMPULSE_OK) {
+#if EI_CLASSIFIER_HAS_ANOMALY == 1
+        *out_anomaly = out_result->anomaly;
+#else
+        *out_anomaly = 0.0f;
+#endif
+    }
+    return err;
+}
+
+// -------------------------------------------------------------
+// Compute z-score, gate Welford update, print result.
+// Returns true when the value is an outlier.
+// -------------------------------------------------------------
+static bool process_feature_zscore(
+    const char *tag,
+    welford_t  *stats,
+    float       value,
+    bool        warmed)
+{
+    if (!warmed) {
+        welford_update(stats, (double)value);
+        ei_printf("%s Z=0.000 [WARMUP] n=%d\n", tag, (int)stats->n);
+        return false;
+    }
+
+    float z      = zscore_from_stats(stats, (double)value);
+    bool  outlier = (fabsf(z) > K_OUTLIER_GATE);
+
+    if (!outlier) {
+        welford_update(stats, (double)value);
+    }
+
+    ei_printf("%s Z=", tag);
+    ei_print_float("", z);
+    ei_printf(" n=%d%s\n", (int)stats->n, outlier ? " OUTLIER" : "");
+
+    return outlier;
+}
+
+// -------------------------------------------------------------
+// Print per-feature classifier results
+// -------------------------------------------------------------
+static void print_channel_results(
+    const char                *tag,
+    const ei_impulse_result_t *res,
+    float                      anomaly_score)
+{
+    ei_printf("--- [%s channel] ---\n", tag);
+
+    for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++) {
+        ei_printf("  %s: ", res->classification[ix].label);
+        ei_print_float("", res->classification[ix].value);
+        ei_printf("\n");
+    }
+
+#if EI_CLASSIFIER_HAS_ANOMALY == 1
+    ei_printf("  anomaly(%s): ", tag);
+    ei_print_float("", anomaly_score);
+    ei_printf("\n");
+#else
+    (void)anomaly_score;
+#endif
+}
+
+// -------------------------------------------------------------
+// Main loop — hub that decouples each feature
 // -------------------------------------------------------------
 extern "C" void ei_main_loop()
 {
-    ei_printf("LODA Inference Starting...\n");
+    ei_printf("LODA Decoupled Inference Starting...\n");
 
-    // Seed RNG for warm-up values
     srand((unsigned int)HAL_GetTick());
     init_warmup_arrays();
 
-    size_t warmup_index = 0;
-    size_t abnormal_index = 0;
+    size_t warmup_idx   = 0;
+    size_t abnormal_idx = 0;
 
-    while (1) {
-        float hum = 0.0f;
-        float temp = 0.0f;
+    while (1)
+    {
+        // ---- timing gate ----
+        __disable_irq();
+        t1 = DWT->CYCCNT;
+        __enable_irq();          // re-enable BEFORE any work
+        __DSB();
 
-        bool hum_warmed  = (g_hum_stats.n  >= k_warmup_samples);
-        bool temp_warmed = (g_temp_stats.n >= k_warmup_samples);
-        bool in_warmup = !(hum_warmed && temp_warmed);
+        // ===========================================================
+        // A) Acquire raw values
+        // ===========================================================
+        bool hum_warmed  = (g_hum_stats.n  >= K_WARMUP_SAMPLES);
+        bool temp_warmed = (g_temp_stats.n >= K_WARMUP_SAMPLES);
+        bool in_warmup   = !(hum_warmed && temp_warmed);
 
-        // ---- A) Select source values ----
+        float hum, temp;
         if (in_warmup) {
-            hum  = warmup_hum[warmup_index];
-            temp = warmup_temp[warmup_index];
+            hum  = warmup_hum[warmup_idx];
+            temp = warmup_temp[warmup_idx];
         } else {
-            hum  = abnormal_samples[abnormal_index][0];
-            temp = abnormal_samples[abnormal_index][1];
+            hum  = abnormal_samples[abnormal_idx][0];
+            temp = abnormal_samples[abnormal_idx][1];
         }
 
-        // Fill window (Hum, Temp). Swap if your model expects Temp, Hum.
-        g_window[0] = hum;
-        g_window[1] = temp;
+        // Neutral baselines (Welford means, or raw value if stats too young)
+        float neutral_hum  = (g_hum_stats.n  >= 2) ? (float)g_hum_stats.mean  : hum;
+        float neutral_temp = (g_temp_stats.n >= 2) ? (float)g_temp_stats.mean : temp;
 
-        // ---- B) Setup signal ----
-        signal_t signal;
-        signal.total_length = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE;
-        signal.get_data = &raw_feature_get_data;
-
-        // ---- C) Run classifier ----
-        ei_impulse_result_t result = { 0 };
-        EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);
-
-        if (res != EI_IMPULSE_OK) {
-            ei_printf("ERR: Classifier failed (%d)\n", res);
-            HAL_Delay(1000);
-            continue;
-        }
-
-        // ---- D) Print sample ----
-        ei_printf("Sample %d: ", (int)(in_warmup ? warmup_index : abnormal_index));
+        ei_printf("========================================\n");
+        ei_printf("Sample %d: ",
+                  (int)(in_warmup ? warmup_idx : abnormal_idx));
         ei_print_float("Hum=", hum);
         ei_printf(" ");
         ei_print_float("Temp=", temp);
         ei_printf("\n");
 
-        for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++) {
-            ei_printf("%s: ", result.classification[ix].label);
-            ei_print_float("", result.classification[ix].value);
-            ei_printf("\n");
-        }
+        // ===========================================================
+        // B) Per-feature inference — Humidity
+        // ===========================================================
+        float               hum_anomaly = 0.0f;
+        ei_impulse_result_t hum_result  = {};
 
-        // ---- E) Decoupled warm-up / Z-scores ----
+        EI_IMPULSE_ERROR err = run_single_feature(
+            0, hum, neutral_hum, neutral_temp,
+            &hum_anomaly, &hum_result);
+
+        if (err != EI_IMPULSE_OK) {
+            ei_printf("ERR: Hum classifier (%d)\n", err);
+            HAL_Delay(1000);
+            continue;
+        }
+        print_channel_results("HUM", &hum_result, hum_anomaly);
+
+        // ===========================================================
+        // C) Per-feature inference — Temperature
+        // ===========================================================
+        float               temp_anomaly = 0.0f;
+        ei_impulse_result_t temp_result  = {};
+
+        err = run_single_feature(
+            1, temp, neutral_hum, neutral_temp,
+            &temp_anomaly, &temp_result);
+
+        if (err != EI_IMPULSE_OK) {
+            ei_printf("ERR: Temp classifier (%d)\n", err);
+            HAL_Delay(1000);
+            continue;
+        }
+        print_channel_results("TEMP", &temp_result, temp_anomaly);
+
+        // ===========================================================
+        // D) Decoupled Z-scores + Welford updates
+        // ===========================================================
+        ei_printf("--- [Z-SCORES] ---\n");
+
+        process_feature_zscore("Hum",  &g_hum_stats,  hum,  hum_warmed);
+        process_feature_zscore("Temp", &g_temp_stats, temp, temp_warmed);
+
+        // ===========================================================
+        // E) Advance index
+        // ===========================================================
         if (in_warmup) {
-            if (!hum_warmed) {
-                welford_update(&g_hum_stats, hum);
-            }
-            if (!temp_warmed) {
-                welford_update(&g_temp_stats, temp);
-            }
-
-            ei_printf("Hum Z=0.000 Temp Z=0.000 [WARMUP] nH=%d nT=%d\n",
-                      (int)g_hum_stats.n, (int)g_temp_stats.n);
-
-            warmup_index++;
-            if (warmup_index >= k_warmup_samples) {
-                warmup_index = 0; // keep cycling warm-up values until both are done
-            }
+            warmup_idx++;
+            if (warmup_idx >= K_WARMUP_SAMPLES) warmup_idx = 0;
         } else {
-            float z_hum  = zscore_from_stats(&g_hum_stats, hum);
-            float z_temp = zscore_from_stats(&g_temp_stats, temp);
-
-            bool hum_outlier  = (fabsf(z_hum) > k_outlier_gate);
-            bool temp_outlier = (fabsf(z_temp) > k_outlier_gate);
-
-            if (!hum_outlier) {
-                welford_update(&g_hum_stats, hum);
-            }
-            if (!temp_outlier) {
-                welford_update(&g_temp_stats, temp);
-            }
-
-            ei_printf("Hum Z=");
-            ei_print_float("", z_hum);
-            ei_printf(" Temp Z=");
-            ei_print_float("", z_temp);
-            ei_printf(" nH=%d nT=%d\n",
-                      (int)g_hum_stats.n, (int)g_temp_stats.n);
-
-            if (hum_outlier || temp_outlier) {
-                ei_printf("ALARM: Z-score exceeded gate (Hum=%d Temp=%d)\n",
-                          hum_outlier ? 1 : 0, temp_outlier ? 1 : 0);
-            }
-
-            abnormal_index++;
-            if (abnormal_index >= k_abnormal_samples) {
-                abnormal_index = 0;
-            }
+            abnormal_idx++;
+            if (abnormal_idx >= K_ABNORMAL_COUNT) abnormal_idx = 0;
         }
 
-#if EI_CLASSIFIER_HAS_ANOMALY == 1
-        ei_printf("anomaly: ");
-        ei_print_float("", result.anomaly);
-        ei_printf("\n");
-#endif
-        ei_printf("----\n");
+        ei_printf("========================================\n");
 
-        HAL_Delay(2000);
+        // ---- end timing ----
+        __disable_irq();
+        t2 = DWT->CYCCNT;
+        __enable_irq();
+        __ISB();
     }
 }
 
